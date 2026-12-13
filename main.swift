@@ -35,6 +35,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         menu.addItem(.separator())
         menu.addItem(NSMenuItem(title: "Quit ScopeWATCH", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q"))
         statusItem.menu = menu
+        watchTerminations()
         applyState()
     }
 
@@ -58,19 +59,41 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             accessibilityDescription: enabled ? "ScopeWATCH: monitoring" : "ScopeWATCH: paused")
     }
 
-    // Quit SEB immediately: polite quit first, force quit if still running after 3 s.
-    // SEB closes other apps when it starts, so remember what was open and
-    // reopen anything that disappeared once SEB is gone.
+    // Apps closed recently: SEB may kill other apps before we even hear that
+    // it launched, so keep a short history of every app that quit.
+    private var recentlyClosed: [(url: URL, at: Date)] = []
+    private var termObserver: NSObjectProtocol?
+
+    private func watchTerminations() {
+        termObserver = NSWorkspace.shared.notificationCenter.addObserver(
+            forName: NSWorkspace.didTerminateApplicationNotification, object: nil, queue: .main
+        ) { [weak self] n in
+            guard let self, let a = n.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication,
+                  a.activationPolicy == .regular, let url = a.bundleURL,
+                  !sebBundleIDs.contains(a.bundleIdentifier ?? ""), url != Bundle.main.bundleURL else { return }
+            let now = Date()
+            self.recentlyClosed.removeAll { now.timeIntervalSince($0.at) > 120 }
+            self.recentlyClosed.append((url, now))
+        }
+    }
+
+    // Quit SEB immediately (polite, then forced after 3 s), then reopen every
+    // app that was open just before SEB started or that closed while it ran.
     private func prompt(for app: NSRunningApplication) {
-        let me = Bundle.main.bundleURL
-        let before = NSWorkspace.shared.runningApplications
+        let started = (app.launchDate ?? Date()).addingTimeInterval(-10)
+        var toRestore = NSWorkspace.shared.runningApplications
             .filter { $0.activationPolicy == .regular && !sebBundleIDs.contains($0.bundleIdentifier ?? "") }
             .compactMap { $0.bundleURL }
-            .filter { $0 != me }
+            .filter { $0 != Bundle.main.bundleURL }
         app.terminate()
         DispatchQueue.main.asyncAfter(deadline: .now() + 3) {
             if !app.isTerminated { app.forceTerminate() }
-            DispatchQueue.main.asyncAfter(deadline: .now() + 1) { self.restore(before) }
+            DispatchQueue.main.asyncAfter(deadline: .now() + 2) {
+                toRestore += self.recentlyClosed.filter { $0.at >= started }.map { $0.url }
+                self.restore(toRestore)
+                // second pass in case something was still shutting down
+                DispatchQueue.main.asyncAfter(deadline: .now() + 5) { self.restore(toRestore) }
+            }
         }
     }
 
@@ -78,8 +101,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let running = Set(NSWorkspace.shared.runningApplications.compactMap { $0.bundleURL })
         let cfg = NSWorkspace.OpenConfiguration()
         cfg.activates = false
-        for url in urls where !running.contains(url) {
-            NSWorkspace.shared.openApplication(at: url, configuration: cfg)
+        for url in Set(urls) where !running.contains(url) {
+            NSWorkspace.shared.openApplication(at: url, configuration: cfg) { _, err in
+                if let err { NSLog("ScopeWATCH: could not reopen \(url.path): \(err)") }
+            }
         }
     }
 
